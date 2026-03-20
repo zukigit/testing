@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/zukigit/testing/models"
@@ -34,7 +36,7 @@ func newZabbixClientV7(config models.ZabbixAPIConfig) (*ZabbixAPIClientV7, error
 		Username: username,
 		Password: password,
 		HTTPClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: models.ZabbixAPITimeout,
 		},
 	}
 
@@ -145,7 +147,50 @@ func (c *ZabbixAPIClientV7) ensureHostGroup(name string) (string, error) {
 	return createResp.GroupIDs[0], nil
 }
 
-// ---------- Main Function ----------
+func (c *ZabbixAPIClientV7) getTemplateByName(name string) (string, error) {
+	var resp []struct {
+		TemplateID string `json:"templateid"`
+		Name       string `json:"name"`
+	}
+
+	err := c.call(models.TemplateGet, map[string]any{
+		"filter": map[string]any{
+			"host": []string{name},
+		},
+	}, &resp)
+	if err != nil {
+		return "", err
+	}
+
+	if len(resp) == 0 {
+		return "", fmt.Errorf("template '%s' not found", name)
+	}
+
+	return resp[0].TemplateID, nil
+}
+
+func (c *ZabbixAPIClientV7) getHostID(name string) (string, error) {
+	var resp []struct {
+		HostID string `json:"hostid"`
+	}
+
+	err := c.call(models.HostGet, map[string]any{
+		"filter": map[string]any{
+			"host": []string{name},
+		},
+	}, &resp)
+	if err != nil {
+		return "", err
+	}
+
+	if len(resp) == 0 {
+		return "", fmt.Errorf("host '%s' not found", name)
+	}
+
+	return resp[0].HostID, nil
+}
+
+// ---------- Exposed Functions ----------
 func (c *ZabbixAPIClientV7) CreateHost(host models.ZbxHost) error {
 
 	// 1. Ensure hostgroup
@@ -206,6 +251,205 @@ func (c *ZabbixAPIClientV7) CreateHost(host models.ZbxHost) error {
 	err = c.call(models.HostCreate, params, &createResp)
 	if err != nil {
 		return fmt.Errorf("failed to create host '%s'", host.Hostname)
+	}
+
+	if len(host.Templates) > 0 {
+		if err := c.AttachHostTemplates(host.Hostname, host.Templates); err != nil {
+			return fmt.Errorf("failed to attach templates: %v", err)
+		}
+	}
+
+	if len(host.HostMacros) > 0 {
+		if err := c.AddHostMacros(host.Hostname, host.HostMacros); err != nil {
+			return fmt.Errorf("failed to add host macros: %v", err)
+		}
+	}
+
+	return nil
+}
+
+func (c *ZabbixAPIClientV7) ImportTemplate(tmplFilePath string) error {
+	sourceData, err := os.ReadFile(tmplFilePath)
+	if err != nil {
+		return fmt.Errorf("failed to read import file '%s': %v", tmplFilePath, err)
+	}
+
+	ext := filepath.Ext(tmplFilePath)
+
+	// Remove the dot
+	if len(ext) > 0 {
+		ext = ext[1:]
+	}
+
+	params := map[string]any{
+		"format": ext,
+		"source": string(sourceData),
+		"rules": map[string]any{
+			"templates": map[string]any{
+				"createMissing":  true,
+				"updateExisting": true,
+			},
+			"items": map[string]any{
+				"createMissing":  true,
+				"updateExisting": true,
+			},
+			"triggers": map[string]any{
+				"createMissing":  true,
+				"updateExisting": true,
+			},
+			"graphs": map[string]any{
+				"createMissing":  true,
+				"updateExisting": true,
+			},
+		},
+	}
+
+	err = c.call(models.ConfigurationImport, params, nil)
+	if err != nil {
+		return fmt.Errorf("failed to import template: %w", err)
+	}
+
+	return nil
+}
+
+func (c *ZabbixAPIClientV7) AddHostMacros(hostName string, newMacros []models.HostMacro) error {
+	if len(newMacros) == 0 {
+		return fmt.Errorf("no host macro is provided")
+	}
+
+	// 1. Get host ID
+	hostID, err := c.getHostID(hostName)
+	if err != nil {
+		return err
+	}
+
+	// 2. Get current macros
+	var hostInfo []map[string]any
+	getParams := map[string]any{
+		"hostids":      hostID,
+		"selectMacros": "extend",
+	}
+	if err := c.call(models.HostGet, getParams, &hostInfo); err != nil {
+		return fmt.Errorf("failed to get current macros for host '%s': %w", hostName, err)
+	}
+
+	// 3. Merge new macros (avoid duplicates)
+	if len(hostInfo) <= 0 {
+		return fmt.Errorf("failed to get host info for '%s': %w", hostName, err)
+	}
+
+	var currentMacros []models.HostMacro
+	macros := hostInfo[0]["macros"]
+	// Convert interface{} → JSON → struct slice
+	b, err := json.Marshal(macros)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, &currentMacros); err != nil {
+		return err
+	}
+
+	macroMap := make(map[string]models.HostMacro)
+
+	// Add current macros
+	for _, m := range currentMacros {
+		if m.Macro != "" { // ignore empty macros
+			macroMap[m.Macro] = m
+		}
+	}
+
+	// Add new macros (overwrite if same macro name)
+	for _, m := range newMacros {
+		if m.Macro != "" {
+			macroMap[m.Macro] = m
+		}
+	}
+
+	// Convert back to slice
+	mergedMacros := make([]models.HostMacro, 0, len(macroMap))
+	for _, m := range macroMap {
+		mergedMacros = append(mergedMacros, m)
+	}
+
+	// 4. Update host with combined macros
+	params := map[string]any{
+		"hostid": hostID,
+		"macros": mergedMacros,
+	}
+	if err := c.call(models.HostUpdate, params, nil); err != nil {
+		return fmt.Errorf("failed to add macros to host '%s': %w", hostName, err)
+	}
+
+	return nil
+}
+
+func (c *ZabbixAPIClientV7) AttachHostTemplates(hostName string, templateNames []string) error {
+
+	if len(templateNames) == 0 {
+		return nil
+	}
+
+	// 1. Get host ID + existing templates
+	var resp []struct {
+		HostID          string `json:"hostid"`
+		ParentTemplates []struct {
+			TemplateID string `json:"templateid"`
+			Name       string `json:"name"`
+		} `json:"parentTemplates"`
+	}
+
+	err := c.call(models.HostGet, map[string]any{
+		"filter": map[string]any{
+			"host": []string{hostName},
+		},
+		"selectParentTemplates": []string{"templateid", "name"},
+	}, &resp)
+	if err != nil {
+		return err
+	}
+
+	if len(resp) == 0 {
+		return fmt.Errorf("host '%s' not found", hostName)
+	}
+
+	hostID := resp[0].HostID
+
+	// 2. Build existing template map
+	templateMap := make(map[string]string) // name -> id
+	for _, t := range resp[0].ParentTemplates {
+		templateMap[t.Name] = t.TemplateID
+	}
+
+	// 3. Resolve new templates
+	for _, name := range templateNames {
+		if _, exists := templateMap[name]; exists {
+			continue
+		}
+
+		tid, err := c.getTemplateByName(name)
+		if err != nil {
+			return err
+		}
+
+		templateMap[name] = tid
+	}
+
+	// 4. Convert to payload
+	var templates []map[string]string
+	for _, tid := range templateMap {
+		templates = append(templates, map[string]string{
+			"templateid": tid,
+		})
+	}
+
+	// 5. Update host
+	params := map[string]any{
+		"hostid":    hostID,
+		"templates": templates,
+	}
+
+	if err := c.call(models.HostUpdate, params, nil); err != nil {
+		return fmt.Errorf("failed to attach templates to host '%s': %w", hostName, err)
 	}
 
 	return nil
